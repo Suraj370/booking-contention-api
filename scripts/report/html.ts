@@ -219,8 +219,8 @@ export function renderHtml(report: Report): string {
     <article class="card">
       <p class="eyebrow">Test 2 · Single seat</p>
       <h2>DB load reduction</h2>
-      <p class="muted">${chartData.dbLoad.requests} concurrent requests for seat A1. Every request does one idempotency lookup;
-        the Redis gate turns the rest away before they open a transaction.</p>
+      <p class="muted">${chartData.dbLoad.requests} concurrent requests for seat A1. Optimistic and NOWAIT check idempotency in
+        PostgreSQL first; the Redis gate answers idempotency and seat holds from Redis, so only the winner reaches PostgreSQL.</p>
       <div class="chart-wrap"><canvas id="chart-db-load" role="img"
         aria-label="Stacked bar chart of total DB queries per seat strategy, split by query type"></canvas></div>
     </article>

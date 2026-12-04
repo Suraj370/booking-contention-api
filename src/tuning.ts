@@ -26,3 +26,6 @@ export const OPTIMISTIC_RETRY = {
 
 /** Seat hold length in seconds: Redis gate key TTL and show_seats.locked_until. */
 export const SEAT_HOLD_SECONDS = 600;
+
+/** TTL of the Redis idempotency cache (idem:<key>) written after a redis-gate commit. */
+export const IDEMPOTENCY_CACHE_SECONDS = 600;

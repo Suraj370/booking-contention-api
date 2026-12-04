@@ -52,7 +52,8 @@ export function renderMarkdown(report: Report): string {
   out.push(
     '',
     'Latency is client-side, per request. DB queries are the increase in `db_queries_total` for the strategy during the run, ' +
-      'including `BEGIN`/`COMMIT`/`ROLLBACK` and the per-request idempotency lookup.',
+      'including `BEGIN`/`COMMIT`/`ROLLBACK`. Every strategy except `redis-gate` starts with an idempotency lookup in PostgreSQL; ' +
+      '`redis-gate` checks idempotency and seat holds in Redis first, so rejected requests never reach PostgreSQL.',
     '',
   );
   return out.join('\n');

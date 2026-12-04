@@ -296,6 +296,12 @@ async function singleSeat(strategy: 'optimistic' | 'pessimistic-nowait' | 'redis
   check(a, 'correctness', `${strategy}: ${requests - 1} rejected with 409`, run.responses.rejected === requests - 1,
     `${run.responses.rejected} × 409, ${run.responses.other} other`);
   check(a, 'double-booking', `${strategy}: exactly 1 booking row`, bookings === 1, `${bookings} rows`);
+  if (strategy === 'redis-gate') {
+    // Winner path: idempotency lookup + BEGIN + UPDATE (CTE) + INSERT + COMMIT.
+    const winnerPath = 5;
+    check(a, 'correctness', 'redis-gate: rejected requests made 0 PostgreSQL queries', run.server.dbQueries <= winnerPath,
+      `${run.server.dbQueries} DB queries in total (winner path is ${winnerPath})`);
+  }
   return run;
 }
 
@@ -468,7 +474,8 @@ async function main(): Promise<void> {
     assertions: [],
   });
   printTestTable(t2);
-  console.log(dim('  DB queries include the per-request idempotency lookup (1 query) every strategy does first.'));
+  console.log(dim('  optimistic and NOWAIT check idempotency in PostgreSQL first (1 query/request); redis-gate checks'));
+  console.log(dim('  idempotency and seat holds in Redis, so only the winner reaches PostgreSQL.'));
 
   heading('Test 3: Overlapping multi-seat stampede, 50 × [A1,A2] + 50 × [A2,A1]');
   console.log(dim('  The API sorts seatIds, so both orders lock A1 then A2. pessimistic-nowait never waits and cannot'));

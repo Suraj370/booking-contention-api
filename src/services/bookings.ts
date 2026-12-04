@@ -76,7 +76,7 @@ export async function insertBooking(
   return toBooking(rows[0]!);
 }
 
-async function findByIdempotencyKey(db: Db, key: string): Promise<Booking | undefined> {
+export async function findByIdempotencyKey(db: Db, key: string): Promise<Booking | undefined> {
   const { rows } = await db.query<BookingRow>(
     `SELECT ${BOOKING_COLUMNS} FROM bookings WHERE idempotency_key = $1`,
     [key],
@@ -84,14 +84,14 @@ async function findByIdempotencyKey(db: Db, key: string): Promise<Booking | unde
   return rows[0] && toBooking(rows[0]);
 }
 
-interface RequestIdentity {
+export interface RequestIdentity {
   idempotencyKey: string;
   showId: number;
   userId: string;
   seatIds: string[];
 }
 
-function assertSameRequest(existing: Booking, req: RequestIdentity): Booking {
+export function assertSameRequest(existing: Booking, req: RequestIdentity): Booking {
   const same =
     existing.showId === req.showId &&
     existing.userId === req.userId &&
