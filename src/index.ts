@@ -6,6 +6,7 @@ import { config } from './config.js';
 import { runMigrations } from './db/migrate.js';
 import { pool } from './db/pool.js';
 import { logger } from './logger.js';
+import { observePool } from './metrics.js';
 
 let shuttingDown = false;
 let server: Server | undefined;
@@ -64,6 +65,7 @@ async function main(): Promise<void> {
   await runMigrations(pool, logger);
   logger.info('migrations up to date');
 
+  observePool(pool);
   const app = createApp({ pool, redis, isShuttingDown: () => shuttingDown });
   server = createServer(app);
   // Outlive common LB idle timeouts (AWS ALB: 60s) so the LB, not us,
