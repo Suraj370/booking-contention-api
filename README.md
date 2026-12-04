@@ -28,7 +28,8 @@ Production: `npm run build && npm start`.
 | `npm run dev`       | Run from source with reload (`tsx watch`)         |
 | `npm run build`     | Compile `src/` to `dist/`                         |
 | `npm start`         | Run `dist/index.js` (loads `.env` if present)     |
-| `npm run typecheck` | Type-check `src/` and `scripts/` without emitting |
+| `npm run typecheck` | Type-check `src/`, `scripts/` and `tests/` without emitting |
+| `npm test`          | Integration tests against real Postgres and Redis (see [Testing](#testing-npm-test)) |
 | `npm run bombard`   | Run the stampede tests against a running server   |
 | `npm run infra:up`  | Start Postgres, Redis, Prometheus and Grafana     |
 | `npm run infra:down`| Stop them (data persists in named volumes)        |
@@ -70,6 +71,9 @@ src/
   db/migrate.ts                migration runner
   cache/redis.ts               ioredis client
   cache/seat-holds.ts          Redis gate Lua scripts
+  cache/idempotency-cache.ts   idem:<key> replay cache for redis-gate
+  cache/redis-recovery.ts      replays hold releases and cache writes missed during a Redis outage
+  cache/errors.ts              CacheUnavailableError (Redis could not answer)
   schemas/booking.ts           request bodies and strategy names
   services/bookings.ts         booking rows and idempotency
   services/inventory.ts        GA strategies: optimistic, pessimistic
@@ -83,6 +87,9 @@ src/
 scripts/
   bombard.ts                   stampede tests and verification (npm run bombard)
   report/                      terminal, Markdown and HTML report renderers
+tests/
+  booking-concurrency.test.ts  integration tests (npm test)
+  helpers/harness.ts           boots the app in-process against booking_test + Redis DB 15
 observability/
   prometheus/prometheus.yml    scrapes host.docker.internal:3000/metrics every 2s
   grafana/provisioning/        Prometheus datasource and dashboard provider
@@ -136,10 +143,17 @@ transaction.
 
 ### `POST /api/v1/seats/lock/:strategy`: assigned seats
 
-Body: `{ "showId": 1, "userId": "u1", "seatIds": ["A2", "A1"], "idempotencyKey": "..." }`
-(1-10 unique ids matching `[A-Z0-9]{1,10}`). Puts each seat on a 10-minute hold
-(`status = 'LOCKED'`, `locked_until = NOW() + 600s`) and records a `HELD`
-booking. A seat is takeable if it is `AVAILABLE` or its earlier hold has expired.
+Body: `{ "showId": 1, "userId": "u1", "seatIds": ["A2", "A1"], "idempotencyKey": "...", "lockTtlSeconds": 600 }`
+(1-10 unique ids matching `[A-Z0-9]{1,10}`). Puts each seat on a hold
+(`status = 'LOCKED'`, `locked_until = NOW() + lockTtlSeconds`) and records a
+`HELD` booking. A seat is takeable if it is `AVAILABLE` or its earlier hold has
+expired.
+
+`lockTtlSeconds` is optional and defaults to 600 (`SEAT_HOLD_SECONDS` in
+[src/tuning.ts](src/tuning.ts)), which is also the maximum. The minimum is 60 in
+production (`SEAT_HOLD_MIN_SECONDS_PRODUCTION`) and 1 otherwise, so tests can
+watch a hold expire. The same TTL is used for the Redis gate keys and the
+PostgreSQL `locked_until`, so both layers release a seat at the same time.
 
 `seatIds` are always sorted, and SQL orders rows by `seat_id COLLATE "C"`.
 Ids are ASCII-only, so both layers use the same byte order: every strategy
@@ -150,7 +164,7 @@ strategies run concurrently.
 | -------------------- | ------------ | ------------- |
 | `optimistic`         | Reads versions without locks, then runs one `UPDATE ... WHERE version = $3 AND <takeable>` per seat, in order. Any miss rolls back the whole request. | 409 `SEATS_UNAVAILABLE`, 409 `SEAT_VERSION_CONFLICT` |
 | `pessimistic-nowait` | `SELECT ... ORDER BY seat_id FOR UPDATE NOWAIT`. If another transaction holds any row, it fails at once with 55P03 instead of queueing. | 409 `SEAT_LOCKED`, 409 `SEATS_UNAVAILABLE` |
-| `redis-gate`         | Answers everything it can from Redis, so rejected requests never reach PostgreSQL (see below). | 409 `SEAT_HELD` (0 DB queries), 409 `SEATS_UNAVAILABLE`, 409 `REQUEST_IN_PROGRESS` |
+| `redis-gate`         | Answers everything it can from Redis, so rejected requests never reach PostgreSQL (see below). Falls back to `pessimistic-nowait` while Redis is unavailable. | 409 `SEAT_HELD` (0 DB queries), 409 `SEATS_UNAVAILABLE`, 409 `REQUEST_IN_PROGRESS` |
 
 #### The Redis gate path
 
@@ -158,7 +172,7 @@ strategies run concurrently.
    booking is replayed (200) with **0 PostgreSQL queries**. A different payload
    under the same key gets 422.
 2. **Seat locks.** A Lua script checks every `show:<showId>:seat:<seatId>` key
-   in canonical order and only then sets them all (`SET NX EX 600`), so a
+   in canonical order and only then sets them all (`SET NX EX <lockTtlSeconds>`), so a
    request gets all its seats or none. If another request holds any seat, the
    response is 409 `SEAT_HELD` with **0 PostgreSQL queries**.
 3. **Winner only.** The PostgreSQL idempotency check, the conditional
@@ -178,6 +192,36 @@ the retry through, the `UNIQUE` `idempotency_key` check finds the original
 booking and replays it, and the freshly taken locks are released. On a
 database failure, the winner releases its locks with a compare-and-delete on
 its own token.
+
+#### When Redis is down
+
+Redis is an accelerator, not the source of truth, so its failure costs speed,
+not correctness. The client is configured to fail fast (`enableOfflineQueue:
+false`, `commandTimeout: 1000` in [src/tuning.ts](src/tuning.ts)): while Redis
+is disconnected, reconnecting, timed out or refusing writes, a cache call
+throws `CacheUnavailableError` at once instead of queueing.
+
+`redis-gate` catches that and serves the request from PostgreSQL alone, using
+the `pessimistic-nowait` path: row locks in canonical order give one winner
+with no deadlocks against requests that did win the gate, and `NOWAIT` turns
+losers away with 409 instead of letting them queue on a hot row and drain the
+pool. Clients see the same status codes as with Redis up, never a 500 or 503.
+Each fallback increments `redis_gate_fallbacks_total` and logs a warning (at
+most one every 10 s).
+
+Writes that Redis missed during the outage are replayed by
+[src/cache/redis-recovery.ts](src/cache/redis-recovery.ts) when it reconnects:
+
+- **Hold releases.** A gate winner that loses in PostgreSQL while Redis is
+  down can't release its hold. Without the replay, that orphaned hold would
+  refuse the seat with `SEAT_HELD` until it expires, even to the client whose
+  fallback booking actually won it.
+- **Cache entries** for bookings committed through the fallback, so their
+  retries replay from Redis as usual.
+
+The replay queue lives in process memory and is capped at 10,000 entries per
+kind. If the process dies first, the stale holds still clear when their TTL
+runs out.
 
 Unknown seats return 404 `SEATS_NOT_FOUND` from `optimistic` and
 `pessimistic-nowait`. `redis-gate` reports them as `SEATS_UNAVAILABLE`.
@@ -219,6 +263,7 @@ default process and Node.js metrics (`nodejs_eventloop_lag_*`,
 | `db_queries_total` | Counter | `strategy`, `operation` | Every statement sent to PostgreSQL. `operation` is the SQL verb (`select`, `update`, `begin`, `commit`, `rollback`, ...) |
 | `booking_duration_seconds` | Histogram | `strategy` | End-to-end request latency, including validation, lock waits and retries. Buckets 5 ms to 2.5 s |
 | `pg_pool_waiting_clients` | Gauge | none | `pool.waitingCount`, sampled at scrape time |
+| `redis_gate_fallbacks_total` | Counter | `operation` | `redis-gate` requests served by PostgreSQL because Redis could not answer. `operation` is the Redis call that failed: `idempotency_cache_get` or `acquire_seat_holds` |
 
 `strategy` values are namespaced by route, so the two optimistic strategies
 stay separate: `inventory/optimistic`, `inventory/pessimistic`,
@@ -253,6 +298,32 @@ The datasource sets `timeInterval: 2s` to match the scrape interval, so
 `$__rate_interval` resolves to about 8 s and short load bursts still show up.
 Prometheus reaches the API through `host.docker.internal`. The compose file
 maps that name with `host-gateway`, so it also works on Linux.
+
+## Testing: `npm test`
+
+[tests/booking-concurrency.test.ts](tests/booking-concurrency.test.ts) uses
+Node's built-in runner (`node:test` and `node:assert/strict`, run through
+`tsx --test`). It boots the real app in-process on an ephemeral port and sends
+real HTTP requests. Start the containers first (`npm run infra:up`); no
+server needs to be running. The whole suite takes about 10 s.
+
+It runs against its own database, `booking_test` (created and migrated on
+first run), and Redis DB 15, so it never touches dev or benchmark data.
+Override them with `TEST_DATABASE_URL` and `TEST_REDIS_URL`. The database name
+must contain `test`, because each test truncates `bookings`. Logs are silent;
+set `TEST_LOG_LEVEL=debug` to see them. Each test starts from the reset demo
+fixture.
+
+| Test | Strategies | What it proves |
+| ---- | ---------- | -------------- |
+| A: 25 requests for seat A1 | `redis-gate`, `pessimistic-nowait` | Exactly one 201 and 24 409s, with one booking row. Retrying the winner's idempotency key returns 200 with the same booking id and adds no row. |
+| B: hold expiry | all three | `user_A` holds B1 with `lockTtlSeconds: 2`, so the Redis key TTL and `locked_until` are both at most 2 s away. `user_B` gets 409 straight away. After 2.3 s, the same request gets 201, B1 shows `locked_by = 'user_B'`, and its version has gone up by one. |
+| C: opposite seat orders | all three | 20 × `[C1,C2]` and 20 × `[C2,C1]` sent together give one winner holding both seats, no partial holds, and no change in `pg_stat_database.deadlocks` (each pool connection's stats are flushed with `pg_stat_force_next_flush()` before reading). |
+| D1: connection drops mid-burst | `redis-gate` | 20 requests for D1. The first request takes the Redis hold, then the client is disconnected before any other request reaches Redis. Result: one 201, 19 409s, one booking row, and 19 fallbacks. After Redis reconnects, the hold on D1 is either gone or owned by the PostgreSQL winner, and retrying the winner returns 200. |
+| D2: Redis stops answering | `redis-gate` | `CLIENT PAUSE` keeps connections open but leaves every command unanswered, so the commands time out. All 20 requests fall back: one 201, 19 409s, one row. |
+
+New bookings return 201 Created, and idempotent replays return 200, so the
+tests assert those codes.
 
 ## Load testing: `npm run bombard`
 

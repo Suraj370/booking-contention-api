@@ -39,6 +39,13 @@ export const dbQueriesTotal = new Counter({
   registers: [register],
 });
 
+export const redisGateFallbacksTotal = new Counter({
+  name: 'redis_gate_fallbacks_total',
+  help: 'redis-gate requests served by the PostgreSQL fallback because Redis could not answer.',
+  labelNames: ['operation'] as const,
+  registers: [register],
+});
+
 export const bookingDurationSeconds = new Histogram({
   name: 'booking_duration_seconds',
   help: 'End-to-end booking request latency, including validation and retries.',

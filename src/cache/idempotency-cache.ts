@@ -1,9 +1,9 @@
 import type { Redis } from 'ioredis';
 import { z } from 'zod';
-import { AppError } from '../errors.js';
 import { logger } from '../logger.js';
 import type { Booking } from '../services/bookings.js';
 import { IDEMPOTENCY_CACHE_SECONDS } from '../tuning.js';
+import { CacheUnavailableError } from './errors.js';
 
 /**
  * Redis copy of committed redis-gate bookings, keyed idem:<idempotencyKey>, so
@@ -12,9 +12,10 @@ import { IDEMPOTENCY_CACHE_SECONDS } from '../tuning.js';
  * through to the database path.
  */
 export interface IdempotencyCache {
+  /** @throws CacheUnavailableError when Redis cannot answer. */
   get(idempotencyKey: string): Promise<Booking | undefined>;
-  /** Best effort: a failed write is logged, never surfaced to the client. */
-  set(booking: Booking): Promise<void>;
+  /** Best effort: a failed write is logged, never thrown. Resolves to whether it was written. */
+  set(booking: Booking): Promise<boolean>;
   /** Removes every idem:* entry (used when bookings are truncated). */
   flushAll(): Promise<number>;
 }
@@ -38,9 +39,7 @@ export function createIdempotencyCache(redis: Redis): IdempotencyCache {
       try {
         raw = await redis.get(PREFIX + idempotencyKey);
       } catch (err) {
-        throw new AppError(503, 'CACHE_UNAVAILABLE', 'Seat hold service unavailable. Retry shortly.', undefined, {
-          cause: err,
-        });
+        throw new CacheUnavailableError('idempotency_cache_get', err);
       }
       if (raw === null) return undefined;
       try {
@@ -55,8 +54,10 @@ export function createIdempotencyCache(redis: Redis): IdempotencyCache {
     async set(booking) {
       try {
         await redis.set(PREFIX + booking.idempotencyKey, JSON.stringify(booking), 'EX', IDEMPOTENCY_CACHE_SECONDS);
+        return true;
       } catch (err) {
         logger.warn({ err, idempotencyKey: booking.idempotencyKey }, 'failed to cache idempotent booking');
+        return false;
       }
     },
 

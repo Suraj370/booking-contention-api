@@ -1,8 +1,5 @@
 import type { Redis, Result } from 'ioredis';
-import { AppError } from '../errors.js';
-import { SEAT_HOLD_SECONDS } from '../tuning.js';
-
-export { SEAT_HOLD_SECONDS };
+import { CacheUnavailableError } from './errors.js';
 
 // Check-then-set inside one script is atomic: Redis runs scripts serially, so
 // a request gets all of its seats or none of them (no partial holds to undo).
@@ -59,9 +56,11 @@ export interface SeatHolds {
   /**
    * Claims every seat or none. `ownerToken` is stored as each key's value; the
    * redis-gate flow passes the request's idempotency key, so a retry can
-   * recognize a hold as its own.
+   * recognize a hold as its own. Keys expire after `ttlSeconds`.
+   *
+   * @throws CacheUnavailableError when Redis cannot answer.
    */
-  acquire(showId: number, sortedSeatIds: string[], ownerToken: string): Promise<AcquireResult>;
+  acquire(showId: number, sortedSeatIds: string[], ownerToken: string, ttlSeconds: number): Promise<AcquireResult>;
   release(hold: SeatHold): Promise<number>;
   flushShow(showId: number): Promise<number>;
 }
@@ -72,16 +71,14 @@ export function createSeatHolds(redis: Redis): SeatHolds {
   redis.defineCommand('releaseSeatHolds', { lua: RELEASE_LUA });
 
   return {
-    async acquire(showId, sortedSeatIds, token) {
+    async acquire(showId, sortedSeatIds, token, ttlSeconds) {
       const keys = sortedSeatIds.map((id) => seatHoldKey(showId, id));
       let conflict: number;
       let heldBy: string;
       try {
-        [conflict, heldBy] = await redis.acquireSeatHolds(keys.length, ...keys, token, SEAT_HOLD_SECONDS);
+        [conflict, heldBy] = await redis.acquireSeatHolds(keys.length, ...keys, token, ttlSeconds);
       } catch (err) {
-        throw new AppError(503, 'CACHE_UNAVAILABLE', 'Seat hold service unavailable. Retry shortly.', undefined, {
-          cause: err,
-        });
+        throw new CacheUnavailableError('acquire_seat_holds', err);
       }
       if (conflict === 0) return { ok: true, hold: { keys, token } };
       return { ok: false, heldSeatId: sortedSeatIds[conflict - 1]!, heldBy };

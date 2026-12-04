@@ -12,7 +12,8 @@
     "build": "tsc -p tsconfig.json",
     "start": "node --env-file-if-exists=.env dist/index.js",
     "dev": "tsx watch --env-file-if-exists=.env src/index.ts",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p scripts/tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p scripts/tsconfig.json && tsc -p tests/tsconfig.json",
+    "test": "tsx --test \"tests/**/*.test.ts\"",
     "infra:up": "docker compose up -d --wait",
     "infra:down": "docker compose down",
     "bombard": "tsx --env-file-if-exists=.env scripts/bombard.ts"

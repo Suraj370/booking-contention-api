@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { config } from '../config.js';
+import { SEAT_HOLD_MIN_SECONDS_PRODUCTION, SEAT_HOLD_SECONDS } from '../tuning.js';
 
 export const MAX_SEATS_PER_REQUEST = 10;
 
@@ -15,6 +17,15 @@ const seatId = z
 export const InventoryBookingBody = z.object({ showId, userId, idempotencyKey });
 export type InventoryBookingInput = z.output<typeof InventoryBookingBody>;
 
+// Optional hold length. Production enforces a floor so a client cannot churn
+// holds; elsewhere 1 s is allowed so tests can watch a hold expire.
+const lockTtlSeconds = z
+  .number()
+  .int()
+  .min(config.NODE_ENV === 'production' ? SEAT_HOLD_MIN_SECONDS_PRODUCTION : 1)
+  .max(SEAT_HOLD_SECONDS)
+  .default(SEAT_HOLD_SECONDS);
+
 export const SeatLockBody = z.object({
   showId,
   userId,
@@ -26,6 +37,7 @@ export const SeatLockBody = z.object({
     .refine((ids) => new Set(ids).size === ids.length, 'seatIds must not contain duplicates')
     // Canonical lock ordering: every strategy locks seats in this order.
     .transform((ids) => [...ids].sort()),
+  lockTtlSeconds,
 });
 export type SeatLockInput = z.output<typeof SeatLockBody>;
 
