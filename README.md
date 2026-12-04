@@ -64,6 +64,7 @@ src/
   logger.ts                    pino instance
   errors.ts                    AppError for expected HTTP failures
   metrics.ts                   Prometheus registry, metrics, GET /metrics handler
+  tuning.ts                    pool, Redis, retry and hold settings (side-effect free)
   db/pool.ts                   pg.Pool
   db/query.ts                  strategy-scoped query/transaction helpers (count every statement)
   db/migrate.ts                migration runner
@@ -81,6 +82,7 @@ src/
   routes/api.ts                /api/v1 routes
 scripts/
   bombard.ts                   stampede tests and verification (npm run bombard)
+  report/                      terminal, Markdown and HTML report renderers
 observability/
   prometheus/prometheus.yml    scrapes host.docker.internal:3000/metrics every 2s
   grafana/provisioning/        Prometheus datasource and dashboard provider
@@ -246,6 +248,20 @@ one. Keep the Grafana dashboard (http://localhost:3001) open while it runs to
 watch each stampede as it happens.
 
 The script exits 1 if any hard assertion fails, so it works as a CI gate.
+
+### Reports
+
+After the three tests, the script prints a comparison table per test (Strategy,
+Success, Rejected (409), Retries, Total DB Queries, p50/p95/p99, Integrity
+Check) and writes three files to `reports/` (gitignored, overwritten each run):
+
+| File | Contents |
+| ---- | -------- |
+| `results.json` | Everything measured: per-run responses by error code, latency stats and every request's latency, DB queries by SQL operation, retries, post-run database state, and every assertion. Also records the timestamp, Node.js and PostgreSQL versions, host CPU and memory, git commit (and whether the tree was dirty), and the server's pool, Redis and retry settings from [src/tuning.ts](src/tuning.ts), so a run can be reproduced. |
+| `REPORT.md` | GitHub-flavored Markdown tables for Tests 1–3 plus integrity results, ready to paste into this README. |
+| `benchmark-report.html` | A standalone dark-theme dashboard: PASS/FAIL badges for zero double-bookings and zero deadlocks, and charts for hot-row retries vs DB queries, latency percentiles across strategies, and DB queries per seat strategy split by query type. Charts load Chart.js from jsDelivr (pinned with a subresource integrity hash). The data tables below them work offline. |
+
+The run ends by printing a clickable `file://` link to the dashboard.
 
 ### What each test checks
 

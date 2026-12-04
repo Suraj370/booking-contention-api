@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { Redis, Result } from 'ioredis';
 import { AppError } from '../errors.js';
+import { SEAT_HOLD_SECONDS } from '../tuning.js';
 
-/** Hold length in seconds; also used for show_seats.locked_until. */
-export const SEAT_HOLD_SECONDS = 600;
+export { SEAT_HOLD_SECONDS };
 
 // Check-then-set inside one script is atomic: Redis runs scripts serially, so
 // a request gets all of its seats or none of them (no partial holds to undo).

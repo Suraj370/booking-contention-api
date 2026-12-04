@@ -2,3 +2,5 @@ node_modules/
 dist/
 .env
 *.log
+# bombard output (regenerated every run)
+reports/
