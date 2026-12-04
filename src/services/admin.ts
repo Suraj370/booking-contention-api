@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import type { IdempotencyCache } from '../cache/idempotency-cache.js';
 import type { SeatHolds } from '../cache/seat-holds.js';
 import { createDb } from '../db/query.js';
 
@@ -10,6 +11,7 @@ export interface ResetResult {
   availableSeats: number;
   seatsSeeded: number;
   redisKeysFlushed: number;
+  idempotencyKeysFlushed: number;
 }
 
 /**
@@ -17,7 +19,11 @@ export interface ResetResult {
  * Prometheus counters are deliberately not reset: they are monotonic, and
  * rate()/increase() over the test window is the way to read them.
  */
-export async function resetDemoState(pool: Pool, seatHolds: SeatHolds): Promise<ResetResult> {
+export async function resetDemoState(
+  pool: Pool,
+  seatHolds: SeatHolds,
+  idempotencyCache: IdempotencyCache,
+): Promise<ResetResult> {
   const db = createDb(pool, 'admin');
   const seatsSeeded = await db.transaction(async (tx) => {
     await tx.query('TRUNCATE bookings');
@@ -38,5 +44,7 @@ export async function resetDemoState(pool: Pool, seatHolds: SeatHolds): Promise<
   });
 
   const redisKeysFlushed = await seatHolds.flushShow(DEMO_SHOW_ID);
-  return { showId: DEMO_SHOW_ID, availableSeats: DEMO_GA_SEATS, seatsSeeded, redisKeysFlushed };
+  // Bookings were truncated, so cached replays would point at rows that no longer exist.
+  const idempotencyKeysFlushed = await idempotencyCache.flushAll();
+  return { showId: DEMO_SHOW_ID, availableSeats: DEMO_GA_SEATS, seatsSeeded, redisKeysFlushed, idempotencyKeysFlushed };
 }

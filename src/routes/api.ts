@@ -1,6 +1,7 @@
 import { type RequestHandler, type Response, Router } from 'express';
 import type { Redis } from 'ioredis';
 import type { Pool } from 'pg';
+import { createIdempotencyCache } from '../cache/idempotency-cache.js';
 import { createSeatHolds } from '../cache/seat-holds.js';
 import { type BookingOutcome, bookingDurationSeconds, bookingRequestsTotal } from '../metrics.js';
 import { requireAdmin } from '../middleware/admin-auth.js';
@@ -69,6 +70,7 @@ async function recordOutcome<T extends { replayed: boolean }>(res: Response, wor
 
 export function apiRouter({ pool, redis }: ApiDeps): Router {
   const seatHolds = createSeatHolds(redis);
+  const idempotencyCache = createIdempotencyCache(redis);
   const router = Router();
 
   router.post(
@@ -93,7 +95,7 @@ export function apiRouter({ pool, redis }: ApiDeps): Router {
     validateBody(SeatLockBody),
     async (req, res) => {
       const strategy = SeatStrategy.parse(req.params.strategy);
-      const result = await recordOutcome(res, () => lockSeats({ pool, seatHolds }, strategy, req.body));
+      const result = await recordOutcome(res, () => lockSeats({ pool, seatHolds, idempotencyCache }, strategy, req.body));
       res.status(result.replayed ? 200 : 201).json({
         strategy,
         replayed: result.replayed,
@@ -103,7 +105,7 @@ export function apiRouter({ pool, redis }: ApiDeps): Router {
   );
 
   router.post('/admin/reset', requireAdmin, async (_req, res) => {
-    res.json(await resetDemoState(pool, seatHolds));
+    res.json(await resetDemoState(pool, seatHolds, idempotencyCache));
   });
 
   return router;

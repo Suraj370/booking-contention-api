@@ -1,24 +1,24 @@
-import { randomUUID } from 'node:crypto';
 import type { Redis, Result } from 'ioredis';
 import { AppError } from '../errors.js';
+import { SEAT_HOLD_SECONDS } from '../tuning.js';
 
-/** Hold length in seconds; also used for show_seats.locked_until. */
-export const SEAT_HOLD_SECONDS = 600;
+export { SEAT_HOLD_SECONDS };
 
 // Check-then-set inside one script is atomic: Redis runs scripts serially, so
 // a request gets all of its seats or none of them (no partial holds to undo).
 // KEYS: hold keys in canonical order. ARGV[1]: owner token. ARGV[2]: TTL seconds.
-// Returns 0 on success, else the 1-based index of the first key already held.
+// Returns {0, ''} on success, else {1-based index of the first held key, its owner token}.
 const ACQUIRE_LUA = `
 for i, key in ipairs(KEYS) do
-  if redis.call('EXISTS', key) == 1 then
-    return i
+  local owner = redis.call('GET', key)
+  if owner then
+    return {i, owner}
   end
 end
 for _, key in ipairs(KEYS) do
   redis.call('SET', key, ARGV[1], 'NX', 'EX', ARGV[2])
 end
-return 0
+return {0, ''}
 `;
 
 // Deletes only keys still owned by this token, so a request whose hold
@@ -36,14 +36,14 @@ return released
 
 declare module 'ioredis' {
   interface RedisCommander<Context> {
-    acquireSeatHolds(numKeys: number, ...keysAndArgs: Array<string | number>): Result<number, Context>;
+    acquireSeatHolds(numKeys: number, ...keysAndArgs: Array<string | number>): Result<[number, string], Context>;
     releaseSeatHolds(numKeys: number, ...keysAndArgs: Array<string | number>): Result<number, Context>;
   }
 }
 
-/** Key layout: show:<showId>:<seatId>. Admin reset flushes show:<showId>:*. */
+/** Key layout: show:<showId>:seat:<seatId>. Admin reset flushes show:<showId>:*. */
 export function seatHoldKey(showId: number, seatId: string): string {
-  return `show:${showId}:${seatId}`;
+  return `show:${showId}:seat:${seatId}`;
 }
 
 export interface SeatHold {
@@ -51,10 +51,17 @@ export interface SeatHold {
   token: string;
 }
 
-export type AcquireResult = { ok: true; hold: SeatHold } | { ok: false; heldSeatId: string };
+export type AcquireResult =
+  | { ok: true; hold: SeatHold }
+  | { ok: false; heldSeatId: string; /** owner token of the blocking hold */ heldBy: string };
 
 export interface SeatHolds {
-  acquire(showId: number, sortedSeatIds: string[]): Promise<AcquireResult>;
+  /**
+   * Claims every seat or none. `ownerToken` is stored as each key's value; the
+   * redis-gate flow passes the request's idempotency key, so a retry can
+   * recognize a hold as its own.
+   */
+  acquire(showId: number, sortedSeatIds: string[], ownerToken: string): Promise<AcquireResult>;
   release(hold: SeatHold): Promise<number>;
   flushShow(showId: number): Promise<number>;
 }
@@ -65,19 +72,19 @@ export function createSeatHolds(redis: Redis): SeatHolds {
   redis.defineCommand('releaseSeatHolds', { lua: RELEASE_LUA });
 
   return {
-    async acquire(showId, sortedSeatIds) {
+    async acquire(showId, sortedSeatIds, token) {
       const keys = sortedSeatIds.map((id) => seatHoldKey(showId, id));
-      const token = randomUUID();
       let conflict: number;
+      let heldBy: string;
       try {
-        conflict = await redis.acquireSeatHolds(keys.length, ...keys, token, SEAT_HOLD_SECONDS);
+        [conflict, heldBy] = await redis.acquireSeatHolds(keys.length, ...keys, token, SEAT_HOLD_SECONDS);
       } catch (err) {
         throw new AppError(503, 'CACHE_UNAVAILABLE', 'Seat hold service unavailable. Retry shortly.', undefined, {
           cause: err,
         });
       }
       if (conflict === 0) return { ok: true, hold: { keys, token } };
-      return { ok: false, heldSeatId: sortedSeatIds[conflict - 1]! };
+      return { ok: false, heldSeatId: sortedSeatIds[conflict - 1]!, heldBy };
     },
 
     release({ keys, token }) {

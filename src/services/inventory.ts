@@ -4,6 +4,7 @@ import { type Db, createDb } from '../db/query.js';
 import { AppError } from '../errors.js';
 import { bookingRetriesTotal } from '../metrics.js';
 import type { InventoryBookingInput, InventoryStrategy } from '../schemas/booking.js';
+import { OPTIMISTIC_RETRY } from '../tuning.js';
 import {
   type Booking,
   type BookingOutcome,
@@ -13,9 +14,7 @@ import {
   withIdempotency,
 } from './bookings.js';
 
-export const OPTIMISTIC_MAX_RETRIES = 15;
-const JITTER_MIN_MS = 2;
-const JITTER_SPAN_MS = 3; // -> 2..5 ms
+const { maxRetries: OPTIMISTIC_MAX_RETRIES, jitterMinMs, jitterMaxMs } = OPTIMISTIC_RETRY;
 
 export interface InventoryBookingResult extends BookingOutcome {
   /** Optimistic only: how many read-then-update attempts the booking took. */
@@ -79,7 +78,7 @@ async function bookOptimistic(db: Db, input: InventoryBookingInput): Promise<{ b
       );
     }
     bookingRetriesTotal.inc({ strategy: inventoryStrategyLabel('optimistic') });
-    await sleep(JITTER_MIN_MS + Math.random() * JITTER_SPAN_MS);
+    await sleep(jitterMinMs + Math.random() * (jitterMaxMs - jitterMinMs));
   }
 }
 

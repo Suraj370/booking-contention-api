@@ -1,12 +1,11 @@
 import pg from 'pg';
 import { config } from '../config.js';
 import { logger } from '../logger.js';
+import { PG_POOL } from '../tuning.js';
 
 export const pool = new pg.Pool({
   connectionString: config.DATABASE_URL,
-  max: 50,
-  idleTimeoutMillis: 30_000,
-  connectionTimeoutMillis: 5_000,
+  ...PG_POOL,
   application_name: 'booking-contention-api',
 });
 

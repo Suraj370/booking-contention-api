@@ -64,6 +64,7 @@ src/
   logger.ts                    pino instance
   errors.ts                    AppError for expected HTTP failures
   metrics.ts                   Prometheus registry, metrics, GET /metrics handler
+  tuning.ts                    pool, Redis, retry and hold settings (side-effect free)
   db/pool.ts                   pg.Pool
   db/query.ts                  strategy-scoped query/transaction helpers (count every statement)
   db/migrate.ts                migration runner
@@ -81,6 +82,7 @@ src/
   routes/api.ts                /api/v1 routes
 scripts/
   bombard.ts                   stampede tests and verification (npm run bombard)
+  report/                      terminal, Markdown and HTML report renderers
 observability/
   prometheus/prometheus.yml    scrapes host.docker.internal:3000/metrics every 2s
   grafana/provisioning/        Prometheus datasource and dashboard provider
@@ -148,7 +150,34 @@ strategies run concurrently.
 | -------------------- | ------------ | ------------- |
 | `optimistic`         | Reads versions without locks, then runs one `UPDATE ... WHERE version = $3 AND <takeable>` per seat, in order. Any miss rolls back the whole request. | 409 `SEATS_UNAVAILABLE`, 409 `SEAT_VERSION_CONFLICT` |
 | `pessimistic-nowait` | `SELECT ... ORDER BY seat_id FOR UPDATE NOWAIT`. If another transaction holds any row, it fails at once with 55P03 instead of queueing. | 409 `SEAT_LOCKED`, 409 `SEATS_UNAVAILABLE` |
-| `redis-gate`         | A Lua script atomically checks every `show:<id>:<seat>` key and only then sets them all (`SET NX EX 600`), so a request gets all its seats or none. Only the gate winner runs the conditional DB update. On a DB failure its keys are released (owner-token compare-and-delete). | 409 `SEAT_HELD` (no DB transaction), 409 `SEATS_UNAVAILABLE` |
+| `redis-gate`         | Answers everything it can from Redis, so rejected requests never reach PostgreSQL (see below). | 409 `SEAT_HELD` (0 DB queries), 409 `SEATS_UNAVAILABLE`, 409 `REQUEST_IN_PROGRESS` |
+
+#### The Redis gate path
+
+1. **Idempotency cache.** `GET idem:<idempotencyKey>`. On a hit, the cached
+   booking is replayed (200) with **0 PostgreSQL queries**. A different payload
+   under the same key gets 422.
+2. **Seat locks.** A Lua script checks every `show:<showId>:seat:<seatId>` key
+   in canonical order and only then sets them all (`SET NX EX 600`), so a
+   request gets all its seats or none. If another request holds any seat, the
+   response is 409 `SEAT_HELD` with **0 PostgreSQL queries**.
+3. **Winner only.** The PostgreSQL idempotency check, the conditional
+   `UPDATE show_seats`, and `INSERT INTO bookings` run in one transaction
+   (5 queries in total).
+4. **Cache the result.** After commit, `SET idem:<key> <booking JSON> EX 600`,
+   so retries take step 1.
+
+Each lock key's value is the request's idempotency key, which marks the
+request that holds it. If a retry finds its own lock but no cache entry (the
+cache write failed or was evicted), it falls back to one PostgreSQL lookup and
+replays the booking instead of reporting `SEAT_HELD`. If the lookup finds
+nothing, the original request is still in flight (409 `REQUEST_IN_PROGRESS`).
+
+PostgreSQL stays the source of truth: if Redis loses every key, the gate lets
+the retry through, the `UNIQUE` `idempotency_key` check finds the original
+booking and replays it, and the freshly taken locks are released. On a
+database failure, the winner releases its locks with a compare-and-delete on
+its own token.
 
 Unknown seats return 404 `SEATS_NOT_FOUND` from `optimistic` and
 `pessimistic-nowait`. `redis-gate` reports them as `SEATS_UNAVAILABLE`.
@@ -158,8 +187,10 @@ must hash to one slot (for example, wrap the show id in a hash tag `{1}`).
 ### `POST /api/v1/admin/reset`
 
 Truncates `bookings` and resets show 1 to 50 GA seats (`version = 1`). It
-re-seeds 100 assigned seats (A1-J10), removes `show:1:*` keys from Redis with
-`SCAN`/`UNLINK` (never `KEYS`). It does not reset Prometheus counters, which
+re-seeds 100 assigned seats (A1-J10), and removes the `show:1:*` seat locks
+and every `idem:*` cache entry from Redis with `SCAN`/`UNLINK` (never `KEYS`).
+Cached replays would otherwise point at bookings that no longer exist. It does
+not reset Prometheus counters, which
 are monotonic. Read them with `rate()`/`increase()` over the test window.
 
 ### Measured locally
@@ -247,12 +278,26 @@ watch each stampede as it happens.
 
 The script exits 1 if any hard assertion fails, so it works as a CI gate.
 
+### Reports
+
+After the three tests, the script prints a comparison table per test (Strategy,
+Success, Rejected (409), Retries, Total DB Queries, p50/p95/p99, Integrity
+Check) and writes three files to `reports/` (gitignored, overwritten each run):
+
+| File | Contents |
+| ---- | -------- |
+| `results.json` | Everything measured: per-run responses by error code, latency stats and every request's latency, DB queries by SQL operation, retries, post-run database state, and every assertion. Also records the timestamp, Node.js and PostgreSQL versions, host CPU and memory, git commit (and whether the tree was dirty), and the server's pool, Redis and retry settings from [src/tuning.ts](src/tuning.ts), so a run can be reproduced. |
+| `REPORT.md` | GitHub-flavored Markdown tables for Tests 1–3 plus integrity results, ready to paste into this README. |
+| `benchmark-report.html` | A standalone dark-theme dashboard: PASS/FAIL badges for zero double-bookings and zero deadlocks, and charts for hot-row retries vs DB queries, latency percentiles across strategies, and DB queries per seat strategy split by query type. Charts load Chart.js from jsDelivr (pinned with a subresource integrity hash). The data tables below them work offline. |
+
+The run ends by printing a clickable `file://` link to the dashboard.
+
 ### What each test checks
 
 | Test | Load | Hard assertions | What it shows |
 | ---- | ---- | --------------- | ------------- |
 | 1. Hot row | 200 concurrent GA bookings for 50 seats, optimistic then pessimistic | Booked + remaining = 50 (no overselling); booking rows = 201 responses; no 5xx. Pessimistic must sell all 50. | Optimistic runs out of retries and leaves seats unsold. This is reported as a `NOTE` with the exact shortfall, not a failure. |
-| 2. Single seat | 300 concurrent requests for seat `A1`, once per seat strategy | Exactly 1 × 201, 299 × 409, 1 booking row | Compares DB queries and p99 latency. `redis-gate` turns losers away before they reach Postgres. |
+| 2. Single seat | 300 concurrent requests for seat `A1`, once per seat strategy | Exactly 1 × 201, 299 × 409, 1 booking row. For `redis-gate`, no more than 5 DB queries in total (the winner's path), proving the 299 losers made none. | Compares DB queries and p99 latency. `redis-gate` turns losers away before they reach Postgres. |
 | 3. Overlap | 50 × `[A1,A2]` + 50 × `[A2,A1]` at once, run against `pessimistic-nowait` and `optimistic` | No 5xx; `pg_stat_database.deadlocks` unchanged; exactly 1 winner; A1 and A2 both held by that winner's user | Canonical lock ordering. `NOWAIT` never waits, so it cannot deadlock by construction. `optimistic` is included because its `UPDATE`s do block on row locks. |
 
 Prometheus counters only go up, so per-run "DB queries" and "Retries" are the
@@ -270,7 +315,7 @@ that window.
 | 1 | inventory/pessimistic | 50/50 sold | 0.33 s | 900 |
 | 2 | seats/optimistic | 1 winner | 560 ms | 1,405 (4.68/request) |
 | 2 | seats/pessimistic-nowait | 1 winner | 478 ms | 1,211 (4.04/request) |
-| 2 | seats/redis-gate | 1 winner | 356 ms | 304 (1.01/request) |
+| 2 | seats/redis-gate | 1 winner | 362 ms | **5** (winner only; 299 losers made 0 queries) |
 | 3 | both | 1 winner each, 0 deadlocks, no partial holds | 142–177 ms | n/a |
 
 The optimistic shortfall varies between runs (16 to 26 unsold seats observed).
