@@ -28,7 +28,8 @@ Production: `npm run build && npm start`.
 | `npm run dev`       | Run from source with reload (`tsx watch`)         |
 | `npm run build`     | Compile `src/` to `dist/`                         |
 | `npm start`         | Run `dist/index.js` (loads `.env` if present)     |
-| `npm run typecheck` | Type-check without emitting                       |
+| `npm run typecheck` | Type-check `src/` and `scripts/` without emitting |
+| `npm run bombard`   | Run the stampede tests against a running server   |
 | `npm run infra:up`  | Start Postgres, Redis, Prometheus and Grafana     |
 | `npm run infra:down`| Stop them (data persists in named volumes)        |
 
@@ -78,6 +79,8 @@ src/
   middleware/error-handler.ts  global error handler and 404 handler
   routes/health.ts             GET /health
   routes/api.ts                /api/v1 routes
+scripts/
+  bombard.ts                   stampede tests and verification (npm run bombard)
 observability/
   prometheus/prometheus.yml    scrapes host.docker.internal:3000/metrics every 2s
   grafana/provisioning/        Prometheus datasource and dashboard provider
@@ -219,6 +222,58 @@ The datasource sets `timeInterval: 2s` to match the scrape interval, so
 `$__rate_interval` resolves to about 8 s and short load bursts still show up.
 Prometheus reaches the API through `host.docker.internal`. The compose file
 maps that name with `host-gateway`, so it also works on Linux.
+
+## Load testing: `npm run bombard`
+
+[scripts/bombard.ts](scripts/bombard.ts) runs three stampede tests one after
+another against a running server, checks the results directly in
+PostgreSQL, and prints comparison tables. Requests go through an undici
+`Agent` with one keep-alive socket per in-flight request, opened before the
+first test, so the client never queues requests or pays for TCP handshakes
+during a stampede.
+
+### Running it
+
+```bash
+npm run infra:up                       # Postgres, Redis, Prometheus, Grafana
+npm run build && LOG_LEVEL=warn npm start   # in a second terminal
+npm run bombard                        # takes about 20 s
+```
+
+Settings come from the environment (or `.env`): `BOMBARD_URL` (default
+`http://localhost:3000`), `DATABASE_URL`, and `ADMIN_TOKEN` if the server sets
+one. Keep the Grafana dashboard (http://localhost:3001) open while it runs to
+watch each stampede as it happens.
+
+The script exits 1 if any hard assertion fails, so it works as a CI gate.
+
+### What each test checks
+
+| Test | Load | Hard assertions | What it shows |
+| ---- | ---- | --------------- | ------------- |
+| 1. Hot row | 200 concurrent GA bookings for 50 seats, optimistic then pessimistic | Booked + remaining = 50 (no overselling); booking rows = 201 responses; no 5xx. Pessimistic must sell all 50. | Optimistic runs out of retries and leaves seats unsold. This is reported as a `NOTE` with the exact shortfall, not a failure. |
+| 2. Single seat | 300 concurrent requests for seat `A1`, once per seat strategy | Exactly 1 × 201, 299 × 409, 1 booking row | Compares DB queries and p99 latency. `redis-gate` turns losers away before they reach Postgres. |
+| 3. Overlap | 50 × `[A1,A2]` + 50 × `[A2,A1]` at once, run against `pessimistic-nowait` and `optimistic` | No 5xx; `pg_stat_database.deadlocks` unchanged; exactly 1 winner; A1 and A2 both held by that winner's user | Canonical lock ordering. `NOWAIT` never waits, so it cannot deadlock by construction. `optimistic` is included because its `UPDATE`s do block on row locks. |
+
+Prometheus counters only go up, so per-run "DB queries" and "Retries" are the
+increase in `/metrics` between the start and end of each run, filtered by
+strategy label. Test 3 waits 11 s before reading `pg_stat_database`, because
+backends can take up to 10 s to flush their statistics when idle. A
+deliberately caused deadlock was confirmed to appear in the counter within
+that window.
+
+### Sample run (local, pool of 50)
+
+| Test | Strategy | Result | p99 | DB queries |
+| ---- | -------- | ------ | --- | ---------- |
+| 1 | inventory/optimistic | 34/50 sold, 2,803 retries | 1.31 s | 12,246 |
+| 1 | inventory/pessimistic | 50/50 sold | 0.33 s | 900 |
+| 2 | seats/optimistic | 1 winner | 560 ms | 1,405 (4.68/request) |
+| 2 | seats/pessimistic-nowait | 1 winner | 478 ms | 1,211 (4.04/request) |
+| 2 | seats/redis-gate | 1 winner | 356 ms | 304 (1.01/request) |
+| 3 | both | 1 winner each, 0 deadlocks, no partial holds | 142–177 ms | n/a |
+
+The optimistic shortfall varies between runs (16 to 26 unsold seats observed).
 
 ## Error responses
 
