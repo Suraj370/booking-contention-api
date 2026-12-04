@@ -8,6 +8,9 @@ const EnvSchema = z.object({
   DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
   REDIS_URL: z.url({ protocol: /^rediss?$/ }),
   SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  // Required as x-admin-token on admin routes when set. Admin routes are
+  // disabled in production unless it is set.
+  ADMIN_TOKEN: z.string().min(16).optional(),
 });
 
 export type Config = z.infer<typeof EnvSchema>;

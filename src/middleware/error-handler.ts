@@ -86,8 +86,8 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
 
   if (mapped.status >= 500) {
     req.log.error({ err }, 'unhandled error');
-  } else if (mapped.status === 409) {
-    req.log.info({ code: mapped.code }, 'lock contention');
+  } else {
+    req.log.debug({ code: mapped.code }, 'request rejected');
   }
 
   const body: ErrorBody = {

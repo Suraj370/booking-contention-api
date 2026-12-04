@@ -1,0 +1,13 @@
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus          # referenced by the provisioned dashboard
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      # Matches the 2s scrape so $__rate_interval stays short (4 x 2s = 8s).
+      timeInterval: 2s

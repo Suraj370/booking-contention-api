@@ -4,17 +4,22 @@ Backend for a high-concurrency seat-booking system (BookMyShow-style). Every
 row lock is taken with raw, parameterized SQL (no ORM), so the locking
 behavior is fully visible in the code.
 
-**Stack:** Node.js 26 · TypeScript (strict, ESM) · Express 5 · PostgreSQL 16 (`pg`) · Redis 7 (`ioredis`) · Zod · pino
+**Stack:** Node.js 26 · TypeScript (strict, ESM) · Express 5 · PostgreSQL 16 (`pg`) · Redis 7 (`ioredis`) · Zod · pino · Prometheus (`prom-client`) · Grafana
 
 ## Quick start
 
 ```bash
 cp .env.example .env     # defaults match docker-compose.yml
 npm install
-npm run db:up            # PostgreSQL 16 + Redis 7, waits until healthy
+npm run infra:up         # PostgreSQL 16, Redis 7, Prometheus, Grafana
 npm run dev              # tsx watch; migrations run on boot
 curl localhost:3000/health
+curl -X POST localhost:3000/api/v1/admin/reset   # seed show 1 before booking
 ```
+
+Grafana opens on the **Booking Contention** dashboard at
+http://localhost:3001 (anonymous read-only access; log in as `admin`/`admin` to
+edit). Prometheus runs at http://localhost:9090.
 
 Production: `npm run build && npm start`.
 
@@ -24,8 +29,8 @@ Production: `npm run build && npm start`.
 | `npm run build`     | Compile `src/` to `dist/`                         |
 | `npm start`         | Run `dist/index.js` (loads `.env` if present)     |
 | `npm run typecheck` | Type-check without emitting                       |
-| `npm run db:up`     | Start Postgres and Redis containers               |
-| `npm run db:down`   | Stop them (data persists in named volumes)        |
+| `npm run infra:up`  | Start Postgres, Redis, Prometheus and Grafana     |
+| `npm run infra:down`| Stop them (data persists in named volumes)        |
 
 Pipe logs through `npx pino-pretty` for readable output in development.
 
@@ -42,6 +47,7 @@ with a readable message if any value is invalid.
 | `LOG_LEVEL`           | `info`          | pino level                          |
 | `NODE_ENV`            | `development`   |                                     |
 | `SHUTDOWN_TIMEOUT_MS` | `10000`         | Graceful-shutdown deadline before a forced exit |
+| `ADMIN_TOKEN`         | unset           | If set, admin routes require `x-admin-token`. Admin routes are disabled in production when unset |
 
 The `pg.Pool` is fixed at `max: 50`, `idleTimeoutMillis: 30000`,
 `connectionTimeoutMillis: 5000` in [src/db/pool.ts](src/db/pool.ts).
@@ -56,12 +62,26 @@ src/
   config.ts                    Zod-validated environment
   logger.ts                    pino instance
   errors.ts                    AppError for expected HTTP failures
+  metrics.ts                   Prometheus registry, metrics, GET /metrics handler
   db/pool.ts                   pg.Pool
+  db/query.ts                  strategy-scoped query/transaction helpers (count every statement)
   db/migrate.ts                migration runner
   cache/redis.ts               ioredis client
+  cache/seat-holds.ts          Redis gate Lua scripts
+  schemas/booking.ts           request bodies and strategy names
+  services/bookings.ts         booking rows and idempotency
+  services/inventory.ts        GA strategies: optimistic, pessimistic
+  services/seats.ts            seat strategies: optimistic, pessimistic-nowait, redis-gate
+  services/admin.ts            demo reset
   middleware/validate.ts       validateBody(schema)
+  middleware/admin-auth.ts     ADMIN_TOKEN guard
   middleware/error-handler.ts  global error handler and 404 handler
   routes/health.ts             GET /health
+  routes/api.ts                /api/v1 routes
+observability/
+  prometheus/prometheus.yml    scrapes host.docker.internal:3000/metrics every 2s
+  grafana/provisioning/        Prometheus datasource and dashboard provider
+  grafana/dashboards/          Booking Contention dashboard JSON
 ```
 
 ## Schema
@@ -90,6 +110,115 @@ file runs in its own transaction. The runner:
 - stores a SHA-256 checksum of each file and **refuses to start** if an
   applied migration has been edited. Add `002_*.sql` instead of editing an
   applied file.
+
+## API
+
+All booking routes take JSON. A new booking returns **201**. A repeat of an
+earlier successful request with the same `idempotencyKey` returns **200** with
+`"replayed": true` and the original booking. Reusing a key with a different
+payload returns **422** `IDEMPOTENCY_KEY_REUSED`.
+
+### `POST /api/v1/inventory/book/:strategy`: General Admission (hot row)
+
+Body: `{ "showId": 1, "userId": "u1", "idempotencyKey": "..." }`. Decrements
+`show_inventory.available_seats` and records a `CONFIRMED` booking in the same
+transaction.
+
+| Strategy      | How it works | Failure modes |
+| ------------- | ------------ | ------------- |
+| `optimistic`  | Reads `available_seats, version` without a lock, then runs `UPDATE ... WHERE version = $2 AND available_seats > 0`. On `rowCount = 0` it retries up to 15 times with 2-5 ms jitter. The response includes `attempts`. | 409 `SOLD_OUT`, 409 `CONTENTION_RETRIES_EXHAUSTED` |
+| `pessimistic` | `SELECT ... FOR UPDATE`, then decrement, insert, and commit. Concurrent buyers queue on the row lock. | 409 `SOLD_OUT` |
+
+### `POST /api/v1/seats/lock/:strategy`: assigned seats
+
+Body: `{ "showId": 1, "userId": "u1", "seatIds": ["A2", "A1"], "idempotencyKey": "..." }`
+(1-10 unique ids matching `[A-Z0-9]{1,10}`). Puts each seat on a 10-minute hold
+(`status = 'LOCKED'`, `locked_until = NOW() + 600s`) and records a `HELD`
+booking. A seat is takeable if it is `AVAILABLE` or its earlier hold has expired.
+
+`seatIds` are always sorted, and SQL orders rows by `seat_id COLLATE "C"`.
+Ids are ASCII-only, so both layers use the same byte order: every strategy
+locks rows in one canonical order, which rules out deadlocks even when
+strategies run concurrently.
+
+| Strategy             | How it works | Failure modes |
+| -------------------- | ------------ | ------------- |
+| `optimistic`         | Reads versions without locks, then runs one `UPDATE ... WHERE version = $3 AND <takeable>` per seat, in order. Any miss rolls back the whole request. | 409 `SEATS_UNAVAILABLE`, 409 `SEAT_VERSION_CONFLICT` |
+| `pessimistic-nowait` | `SELECT ... ORDER BY seat_id FOR UPDATE NOWAIT`. If another transaction holds any row, it fails at once with 55P03 instead of queueing. | 409 `SEAT_LOCKED`, 409 `SEATS_UNAVAILABLE` |
+| `redis-gate`         | A Lua script atomically checks every `show:<id>:<seat>` key and only then sets them all (`SET NX EX 600`), so a request gets all its seats or none. Only the gate winner runs the conditional DB update. On a DB failure its keys are released (owner-token compare-and-delete). | 409 `SEAT_HELD` (no DB transaction), 409 `SEATS_UNAVAILABLE` |
+
+Unknown seats return 404 `SEATS_NOT_FOUND` from `optimistic` and
+`pessimistic-nowait`. `redis-gate` reports them as `SEATS_UNAVAILABLE`.
+`redis-gate` uses multi-key Lua, so on Redis Cluster all of a request's keys
+must hash to one slot (for example, wrap the show id in a hash tag `{1}`).
+
+### `POST /api/v1/admin/reset`
+
+Truncates `bookings` and resets show 1 to 50 GA seats (`version = 1`). It
+re-seeds 100 assigned seats (A1-J10), removes `show:1:*` keys from Redis with
+`SCAN`/`UNLINK` (never `KEYS`). It does not reset Prometheus counters, which
+are monotonic. Read them with `rate()`/`increase()` over the test window.
+
+### Measured locally
+
+300 concurrent GA requests against 50 seats (one instance, pool of 50):
+
+| Strategy      | Sold | Rejected                   | Retries | DB queries | Wall time |
+| ------------- | ---- | -------------------------- | ------- | ---------- | --------- |
+| `optimistic`  | 33   | 267 contention, 17 seats left unsold | 4,265 | 18,593 | 1.5 s |
+| `pessimistic` | 50   | 250 sold out               | 0       | 1,300      | 0.36 s    |
+
+On a single hot row, optimistic locking degrades into a retry storm and leaves
+inventory unsold, while queueing on the row lock is both faster and complete.
+
+## Metrics and dashboards
+
+`GET /metrics` serves the Prometheus text format (`Content-Type:
+register.contentType`) from a dedicated `prom-client` registry. It includes the
+default process and Node.js metrics (`nodejs_eventloop_lag_*`,
+`process_cpu_*`, memory, GC) and these series:
+
+| Metric | Type | Labels | Meaning |
+| ------ | ---- | ------ | ------- |
+| `booking_requests_total` | Counter | `strategy`, `outcome` | Every request to a booking route. `outcome`: `success`, `replayed` (idempotent repeat), `sold_out`, `contention`, `error` |
+| `booking_retries_total` | Counter | `strategy` | Optimistic re-attempts after a version conflict |
+| `db_queries_total` | Counter | `strategy`, `operation` | Every statement sent to PostgreSQL. `operation` is the SQL verb (`select`, `update`, `begin`, `commit`, `rollback`, ...) |
+| `booking_duration_seconds` | Histogram | `strategy` | End-to-end request latency, including validation, lock waits and retries. Buckets 5 ms to 2.5 s |
+| `pg_pool_waiting_clients` | Gauge | none | `pool.waitingCount`, sampled at scrape time |
+
+`strategy` values are namespaced by route, so the two optimistic strategies
+stay separate: `inventory/optimistic`, `inventory/pessimistic`,
+`seats/optimistic`, `seats/pessimistic-nowait`, `seats/redis-gate`. DB work
+from the reset endpoint is labelled `admin`. An unknown `:strategy` path
+segment is recorded as `inventory/invalid` or `seats/invalid`, so arbitrary
+URLs cannot create new series.
+
+Outcome rules: `sold_out` means committed state says no stock or the seat is
+taken (`SOLD_OUT`, `SEATS_UNAVAILABLE`). `contention` means the request lost a
+race and could succeed if retried (`CONTENTION_RETRIES_EXHAUSTED`,
+`SEAT_LOCKED`, `SEAT_HELD`, `SEAT_VERSION_CONFLICT`). Everything else that
+fails, including validation errors, is `error`.
+
+`/metrics` is unauthenticated, like most scrape endpoints. Restrict it at the
+network level in production.
+
+### Grafana dashboard
+
+The provisioned **Booking Contention** dashboard (refreshes every 5 s) has
+these panels:
+
+| Panel | Query |
+| ----- | ----- |
+| Retry Rate | `sum by (strategy) (rate(booking_retries_total[$__rate_interval]))` |
+| DB Queries/sec | `sum by (strategy) (rate(db_queries_total[$__rate_interval]))` |
+| p99 Latency | `histogram_quantile(0.99, sum by (le, strategy) (rate(booking_duration_seconds_bucket[$__rate_interval])))` |
+| PG Pool Waiting Connections | `max by (instance) (pg_pool_waiting_clients)` |
+| Booking Outcomes/sec | `sum by (strategy, outcome) (rate(booking_requests_total[$__rate_interval]))` (stacked) |
+
+The datasource sets `timeInterval: 2s` to match the scrape interval, so
+`$__rate_interval` resolves to about 8 s and short load bursts still show up.
+Prometheus reaches the API through `host.docker.internal`. The compose file
+maps that name with `host-gateway`, so it also works on Linux.
 
 ## Error responses
 

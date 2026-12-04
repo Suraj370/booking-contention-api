@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import express, { type Express } from 'express';
 import { pinoHttp } from 'pino-http';
 import { logger } from './logger.js';
+import { metricsHandler } from './metrics.js';
 import { errorHandler, notFoundHandler } from './middleware/error-handler.js';
+import { apiRouter } from './routes/api.js';
 import { healthRouter, type HealthDeps } from './routes/health.js';
 
 export type AppDeps = HealthDeps;
@@ -28,8 +30,9 @@ export function createApp(deps: AppDeps): Express {
         if (res.statusCode >= 400) return 'warn';
         return 'info';
       },
+      // Probes and the 2s Prometheus scrape would otherwise dominate the logs.
       autoLogging: {
-        ignore: (req) => req.url === '/health',
+        ignore: (req) => req.url === '/health' || req.url === '/metrics',
       },
     }),
   );
@@ -43,6 +46,8 @@ export function createApp(deps: AppDeps): Express {
   app.use(express.json({ limit: '100kb' }));
 
   app.use(healthRouter(deps));
+  app.get('/metrics', metricsHandler);
+  app.use('/api/v1', apiRouter(deps));
 
   app.use(notFoundHandler);
   app.use(errorHandler);
