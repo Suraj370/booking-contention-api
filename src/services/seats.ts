@@ -1,9 +1,12 @@
 import type { Pool } from 'pg';
+import { CacheUnavailableError } from '../cache/errors.js';
 import type { IdempotencyCache } from '../cache/idempotency-cache.js';
-import { SEAT_HOLD_SECONDS, type SeatHold, type SeatHolds } from '../cache/seat-holds.js';
+import type { RedisRecovery } from '../cache/redis-recovery.js';
+import { type AcquireResult, type SeatHolds, seatHoldKey } from '../cache/seat-holds.js';
 import { type Db, PG_LOCK_NOT_AVAILABLE, type Tx, createDb, isPgError } from '../db/query.js';
 import { AppError } from '../errors.js';
 import { logger } from '../logger.js';
+import { redisGateFallbacksTotal } from '../metrics.js';
 import type { SeatLockInput, SeatStrategy } from '../schemas/booking.js';
 import {
   type Booking,
@@ -54,7 +57,7 @@ function recordHold(tx: Tx, input: SeatLockInput): Promise<Booking> {
  * there first: roll back everything and report 409.
  */
 async function lockOptimistic({ db }: SeatDeps, input: SeatLockInput): Promise<Booking> {
-  const { showId, userId, seatIds } = input;
+  const { showId, userId, seatIds, lockTtlSeconds } = input;
 
   const { rows } = await db.query<{ seat_id: string; version: number; takeable: boolean }>(
     `SELECT seat_id, version, ${SEAT_IS_TAKEABLE} AS takeable
@@ -77,7 +80,7 @@ async function lockOptimistic({ db }: SeatDeps, input: SeatLockInput): Promise<B
                 locked_until = NOW() + $5 * INTERVAL '1 second',
                 version = version + 1
           WHERE show_id = $1 AND seat_id = $2 AND version = $3 AND ${SEAT_IS_TAKEABLE}`,
-        [showId, seatId, versions.get(seatId), userId, SEAT_HOLD_SECONDS],
+        [showId, seatId, versions.get(seatId), userId, lockTtlSeconds],
       );
       if (updated.rowCount === 0) {
         throw new BookingRejection('contention', 'SEAT_VERSION_CONFLICT', `Seat ${seatId} changed while locking. Retry.`, {
@@ -94,7 +97,7 @@ async function lockOptimistic({ db }: SeatDeps, input: SeatLockInput): Promise<B
  * fail immediately (55P03) instead of queueing behind another transaction.
  */
 function lockPessimisticNowait({ db }: SeatDeps, input: SeatLockInput): Promise<Booking> {
-  const { showId, userId, seatIds } = input;
+  const { showId, userId, seatIds, lockTtlSeconds } = input;
 
   return db.transaction(async (tx) => {
     let locked;
@@ -128,7 +131,7 @@ function lockPessimisticNowait({ db }: SeatDeps, input: SeatLockInput): Promise<
               version = version + 1
         WHERE show_id = $1 AND seat_id = ANY($2::text[]) AND ${SEAT_IS_TAKEABLE}
         RETURNING seat_id`,
-      [showId, seatIds, userId, SEAT_HOLD_SECONDS],
+      [showId, seatIds, userId, lockTtlSeconds],
     );
     if (updated.rowCount !== seatIds.length) {
       throw seatsUnavailable(missingFrom(seatIds, updated.rows.map((r) => r.seat_id)));
@@ -137,24 +140,15 @@ function lockPessimisticNowait({ db }: SeatDeps, input: SeatLockInput): Promise<
   });
 }
 
-interface RedisGateDeps {
-  db: Db;
+export interface RedisGateDeps {
   seatHolds: SeatHolds;
   idempotencyCache: IdempotencyCache;
-}
-
-async function releaseQuietly(seatHolds: SeatHolds, hold: SeatHold): Promise<void> {
-  try {
-    await seatHolds.release(hold);
-  } catch (err) {
-    // Keys still expire after SEAT_HOLD_SECONDS; until then the gate blocks these seats.
-    logger.error({ err, keys: hold.keys }, 'failed to release Redis seat holds');
-  }
+  redisRecovery: RedisRecovery;
 }
 
 /** The conditional seat update + booking insert, run only by the gate winner. */
 function claimSeatsInDb(db: Db, input: SeatLockInput): Promise<Booking> {
-  const { showId, userId, seatIds } = input;
+  const { showId, userId, seatIds, lockTtlSeconds } = input;
   return db.transaction(async (tx) => {
     // The CTE takes row locks in canonical order, so this cannot deadlock
     // with other strategies writing the same seats concurrently.
@@ -173,7 +167,7 @@ function claimSeatsInDb(db: Db, input: SeatLockInput): Promise<Booking> {
         WHERE s.show_id = $1 AND s.seat_id = t.seat_id
           AND (s.status = 'AVAILABLE' OR (s.status = 'LOCKED' AND s.locked_until < NOW()))
         RETURNING s.seat_id`,
-      [showId, seatIds, userId, SEAT_HOLD_SECONDS],
+      [showId, seatIds, userId, lockTtlSeconds],
     );
     if (updated.rowCount !== seatIds.length) {
       // Missing or not takeable (e.g. held via another strategy).
@@ -181,6 +175,48 @@ function claimSeatsInDb(db: Db, input: SeatLockInput): Promise<Booking> {
     }
     return recordHold(tx, input);
   });
+}
+
+// One warning per interval is enough to page someone; the counter has the rate.
+const FALLBACK_LOG_INTERVAL_MS = 10_000;
+let lastFallbackLogAt = 0;
+
+/**
+ * Layer 2 of redis-gate, used while Redis cannot answer: the pessimistic
+ * NOWAIT path. Row locks keep it correct on their own (one winner, no double
+ * booking, canonical lock order so no deadlocks against gate winners), and
+ * NOWAIT stops losers from queueing on a hot row and draining the pool, so
+ * they still get a fast 409. Redis writes (cache entry, release of a hold
+ * that may have been taken) go through redisRecovery, which replays them
+ * once Redis is back.
+ */
+async function lockViaPostgres(
+  { db, redisRecovery }: { db: Db; redisRecovery: RedisRecovery },
+  input: SeatLockInput,
+  cause: CacheUnavailableError,
+): Promise<BookingOutcome> {
+  redisGateFallbacksTotal.inc({ operation: cause.operation });
+  const now = Date.now();
+  if (now - lastFallbackLogAt >= FALLBACK_LOG_INTERVAL_MS) {
+    lastFallbackLogAt = now;
+    logger.warn({ err: cause, operation: cause.operation }, 'Redis unavailable: redis-gate falling back to PostgreSQL');
+  }
+
+  let outcome: BookingOutcome;
+  try {
+    outcome = await withIdempotency(db, input, () => lockPessimisticNowait({ db }, input));
+  } catch (err) {
+    if (cause.operation === 'acquire_seat_holds') {
+      // The acquire may have run with its reply lost, leaving holds owned by
+      // this request. It lost in PostgreSQL, so they must not block the seats.
+      const keys = input.seatIds.map((id) => seatHoldKey(input.showId, id));
+      redisRecovery.releaseHold({ keys, token: input.idempotencyKey });
+    }
+    throw err;
+  }
+  // Retries must find this booking in Redis, as they would after a gate win.
+  redisRecovery.cacheBooking(outcome.booking);
+  return outcome;
 }
 
 /**
@@ -191,6 +227,7 @@ function claimSeatsInDb(db: Db, input: SeatLockInput): Promise<Booking> {
  *  2. seat locks held by another request -> 409 SEAT_HELD (0 DB queries)
  *  3. gate won -> PostgreSQL idempotency check + conditional UPDATE + INSERT,
  *     then cache the result so retries take path 1
+ *  4. Redis cannot answer (down, reconnecting, timed out) -> lockViaPostgres
  *
  * Each hold key stores the request's idempotency key as its owner. If a
  * retry finds its own hold but no cache entry (the cache write failed or was
@@ -198,20 +235,34 @@ function claimSeatsInDb(db: Db, input: SeatLockInput): Promise<Booking> {
  * UNIQUE idempotency_key constraint keeps this correct even if Redis loses
  * every key.
  */
-async function lockRedisGate(deps: RedisGateDeps, input: SeatLockInput): Promise<BookingOutcome> {
-  const { db, seatHolds, idempotencyCache } = deps;
-  const { idempotencyKey, showId, seatIds } = input;
+async function lockRedisGate(deps: RedisGateDeps & { db: Db }, input: SeatLockInput): Promise<BookingOutcome> {
+  const { db, seatHolds, idempotencyCache, redisRecovery } = deps;
+  const { idempotencyKey, showId, seatIds, lockTtlSeconds } = input;
 
-  const cached = await idempotencyCache.get(idempotencyKey);
+  let cached: Booking | undefined;
+  try {
+    cached = await idempotencyCache.get(idempotencyKey);
+  } catch (err) {
+    if (err instanceof CacheUnavailableError) return lockViaPostgres(deps, input, err);
+    throw err;
+  }
   if (cached) return { booking: assertSameRequest(cached, input), replayed: true };
 
-  const gate = await seatHolds.acquire(showId, seatIds, idempotencyKey);
+  let gate: AcquireResult;
+  try {
+    gate = await seatHolds.acquire(showId, seatIds, idempotencyKey, lockTtlSeconds);
+  } catch (err) {
+    // If the script ran but its reply was lost, our keys may exist:
+    // lockViaPostgres releases them if this request loses.
+    if (err instanceof CacheUnavailableError) return lockViaPostgres(deps, input, err);
+    throw err;
+  }
   if (!gate.ok) {
     if (gate.heldBy === idempotencyKey) {
       // Our own hold: an earlier attempt with this key committed or is in flight.
       const existing = await findByIdempotencyKey(db, idempotencyKey);
       if (existing) {
-        await idempotencyCache.set(existing);
+        redisRecovery.cacheBooking(existing);
         return { booking: assertSameRequest(existing, input), replayed: true };
       }
       throw new BookingRejection('contention', 'REQUEST_IN_PROGRESS',
@@ -226,15 +277,15 @@ async function lockRedisGate(deps: RedisGateDeps, input: SeatLockInput): Promise
   try {
     outcome = await withIdempotency(db, input, () => claimSeatsInDb(db, input));
   } catch (err) {
-    await releaseQuietly(seatHolds, gate.hold);
+    redisRecovery.releaseHold(gate.hold);
     throw err;
   }
   if (outcome.replayed) {
     // PostgreSQL already had this key (Redis lost it): the holds we just took
     // belong to no new booking, so free them instead of blocking the seats.
-    await releaseQuietly(seatHolds, gate.hold);
+    redisRecovery.releaseHold(gate.hold);
   }
-  await idempotencyCache.set(outcome.booking);
+  redisRecovery.cacheBooking(outcome.booking);
   return outcome;
 }
 
@@ -246,11 +297,11 @@ const DB_STRATEGIES: Record<DbStrategy, (deps: { db: Db }, input: SeatLockInput)
 };
 
 export function lockSeats(
-  { pool, seatHolds, idempotencyCache }: { pool: Pool; seatHolds: SeatHolds; idempotencyCache: IdempotencyCache },
+  { pool, ...gate }: RedisGateDeps & { pool: Pool },
   strategy: SeatStrategy,
   input: SeatLockInput,
 ): Promise<BookingOutcome> {
   const db = createDb(pool, seatStrategyLabel(strategy));
-  if (strategy === 'redis-gate') return lockRedisGate({ db, seatHolds, idempotencyCache }, input);
+  if (strategy === 'redis-gate') return lockRedisGate({ db, ...gate }, input);
   return withIdempotency(db, input, () => DB_STRATEGIES[strategy]({ db }, input));
 }
